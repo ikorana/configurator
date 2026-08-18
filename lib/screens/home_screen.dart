@@ -506,6 +506,38 @@ class _HomeScreenState extends State<HomeScreen> {
                                           await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 2});
                                           setPopupState(() => statusMessage = "Lamba $dev toggle edildi.");
                                           break;
+                                        case 'reset_params':
+                                          final confirm = await showDialog<bool>(
+                                            context: context,
+                                            builder: (ctx) => AlertDialog(
+                                              backgroundColor: const Color(0xFF252538),
+                                              title: const Text("Parametreleri Sıfırla", style: TextStyle(color: Colors.white)),
+                                              content: Text(
+                                                "Lamba $dev için grup üyeliği, min/max seviye, fade/efade ve PHM değerleri "
+                                                "fabrika ayarına döndürülecek. Adres ve tuş tipi etkilenmeyecek.\n\n"
+                                                "Eski firmware ile flaşlanmış kartlarda EEPROM'da kalan çöp veriyi "
+                                                "(get_detail/get_gurup'un yanıtsız kalmasına neden olan) temizlemek içindir.",
+                                                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                                              ),
+                                              actions: [
+                                                TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("Vazgeç")),
+                                                TextButton(
+                                                  onPressed: () => Navigator.pop(ctx, true),
+                                                  child: const Text("Sıfırla", style: TextStyle(color: Colors.redAccent)),
+                                                ),
+                                              ],
+                                            ),
+                                          );
+                                          if (confirm == true) {
+                                            setPopupState(() => statusMessage = "Lamba $dev parametreleri sıfırlanıyor...");
+                                            final resp = await _sendRl1Command({"com": "rl1_reset_params", "dev": dev});
+                                            setPopupState(() {
+                                              statusMessage = (resp != null && resp['ok'] == 1)
+                                                  ? "Lamba $dev parametreleri fabrika ayarına döndürüldü."
+                                                  : "Hata: Lamba $dev parametreleri sıfırlanamadı!";
+                                            });
+                                          }
+                                          break;
                                       }
                                     },
                                     itemBuilder: (context) => const [
@@ -539,6 +571,15 @@ class _HomeScreenState extends State<HomeScreen> {
                                           Icon(Icons.swap_horiz, size: 16, color: Colors.cyanAccent),
                                           SizedBox(width: 8),
                                           Text("Toggle", style: TextStyle(fontSize: 12)),
+                                        ]),
+                                      ),
+                                      PopupMenuDivider(),
+                                      PopupMenuItem(
+                                        value: 'reset_params',
+                                        child: Row(children: [
+                                          Icon(Icons.restore, size: 16, color: Colors.orangeAccent),
+                                          SizedBox(width: 8),
+                                          Text("Parametreleri Sıfırla", style: TextStyle(fontSize: 12)),
                                         ]),
                                       ),
                                     ],
