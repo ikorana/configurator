@@ -1,0 +1,36 @@
+[1. FİZİKSEL CİHAZLAR]
+Sisteme bağlı olan röle modülleri, dimmerlar ve anahtar girişlerini buradan tanımlayın. Her modülün bacak sayısını ve tipini seçerek donanım listenizi oluşturun.
+
+[2. AKSİYON SİHİRBAZI]
+Fiziksel bacakları mantıksal görevlere dönüştürün. Lambalar, perdeler, prizler ve özel sulama motorları (mwater) burada oluşturulur. Giriş ve çıkışları birbirine bağlayın.
+
+[3. PANO GÖRÜNÜMÜ]
+Oluşturduğunuz aksiyonların hangi fiziksel modülün hangi bacağına denk geldiğini interaktif bir pano şeması üzerinden kontrol edin.
+
+[4. SULAMA SİHİRBAZI]
+Bahçe sulama sisteminizi yapılandırın. Pompa seçimi yapın, sistem olaylarını bağlayın ve gün bazlı gelişmiş zamanlama tabloları oluşturun.
+
+[6. AYDINLATMA SİHİRBAZI]
+Çevre ve bahçe aydınlatmasını olay bazlı yönetmek için kullanılır.
+- AYDINLATMA GRUPLARI: Bahçe, duvar, yol gibi lamba gruplarını rölelere atayın.
+- ZONE SİSTEMİ: Her grubu 'Güvenlik', 'Dekorasyon' veya 'Karşılama' gibi mantıksal bölgelere bağlayın.
+- ZONE ZAMANLAMALARI: Sağ üstteki saat ikonuna tıklayarak her bölge tipi için genel açılış ve kapanış saatlerini belirleyin.
+- TETİKLEYİCİLER: Lambaların sadece saate göre değil, Güneş durumuna veya Alarm mesajlarına göre nasıl davranacağını (On, Off, Flash) seçin.
+- BAĞIMSIZ DOSYA: Aydınlatma ayarları 'lighting.json' olarak ayrı saklanır ve TFTP ile cihazdan bağımsız okunabilir.
+
+[TFTP İŞLEMLERİ]
+Cihaza bağlanmak için 'BAĞLAN' butonunu kullanın. Ardından 'TFTP' menüsünden projenizi cihaza yükleyebilir (Put) veya cihazdaki mevcut projeyi bilgisayarınıza çekebilirsiniz (Get).
+
+[İPUÇLARI VE NOTLAR]
+- Herhangi bir aksiyonu sildikten sonra cihazın hafızasını temizlemek için 'Mod Format' özelliğini kullanmayı unutmayın.
+- Kat planında duvarları çizdikten sonra 'Gezinme' moduna geçerek odaları yerleştirebilirsiniz.
+
+[YENİ PROJE OLUŞTUR]
+- Bağlan butonu ile ana cihaza baglanın. Ardından fiziksel cihazlarınızı, aksiyonlarınızı oluşturun ve TFTP put ile Ana cihaza gönderin. Ardından ana cihazı resetleyin. Oluşturdugunuz proje ana cihaz tarafından çalıştırılmaya başlayacaktır.
+- Cihazı resetledikten sonra intro alarak ana cihazın hangi aksiyonları oluşturduğunu görebilirsiniz.
+- Merkezi kontroller detayları içinden sistem ayarları butonu ile ana cihazı ayarlayabilir,
+  Ana cihaz konfigürasyonunu yedekleyebilir veya daha önce aldığınız yedek varsa geri yükleyebilirsiniz.
+- Sisteme bir modül eklediğinizde modülün input ve outputları tüm projeye eklenecektir.
+- Eklediğiniz bir cihaza kalıcı ID ekleyebilirsiniz. Bu kalıcı ID tanımlanmadan cihaz çalışmayacaktır. ID Tanımlama işlemini cihaz kartına tıklayıp "Adresle" butonuna basarak yapabilirsiniz.
+- Eklediğiniz ve ID sini tanımladığınız bir cihazın fiziksel olarak çalışıp çalışmadıgını anlamak için "Alive" butonuna basınız.
+- Eklediğiniz ve ID sini tanımladığınız bir cihazı fiziksel olarak görmek istiyorsanız "Identity" butonunu kullanabilirsiniz.
