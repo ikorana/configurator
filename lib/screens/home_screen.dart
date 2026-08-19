@@ -357,7 +357,11 @@ class _HomeScreenState extends State<HomeScreen> {
                           if (currentId != null) ...[
                             Text("Okunan ID: $currentId", style: const TextStyle(color: Colors.white, fontSize: 13)),
                             Text(
-                              frmType == 1 ? "Cihaz Tipi: 5li Röle" : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)",
+                              frmType == 1
+                                  ? "Cihaz Tipi: 5li Röle"
+                                  : frmType == 2
+                                      ? "Cihaz Tipi: 5li Ek Röle"
+                                      : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)",
                               style: const TextStyle(color: Colors.lightGreenAccent, fontSize: 13),
                             ),
                             const SizedBox(height: 12),
@@ -453,8 +457,15 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                           ],
                           const SizedBox(height: 8),
+                          if (frmType == 2) ...[
+                            const Text(
+                              "Bu kart bir 5li Ek Röle (frmtype=2) — DALI protokolü konuşmuyor.\n"
+                              "Röle/tuş numaralandırması (fout/fin) kurulum sırasında atanıyor, "
+                              "bu ekrandan değiştirilemez.",
+                              style: TextStyle(color: Colors.white38, fontSize: 11),
+                            ),
+                          ] else ...[
                           // Aşağıdaki 5 kanal listesi frmtype==1 (ROLE1/5li röle) içindir.
-                          // Farklı frmtype'lı bir uç kart eklendiğinde kanal sayısı değişebilir.
                           ...List.generate(5, (i) {
                             final dev = i + 1;
                             return Padding(
@@ -658,6 +669,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               child: const Text("OKU", style: TextStyle(fontSize: 11)),
                             ),
                           ),
+                          ],
                         ],
                           ),
                         ),
@@ -1065,6 +1077,448 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // Topbar kalabalıklaşmasın diye daha az sık kullanılan aksiyonlar buraya
+  // (açılır menüye) taşındı: Yardım, DALI, Oda Düzenle, Özet, Dosya Oku/Yaz,
+  // Cihaz Testi (ROLE1 fabrika testi — henüz yapım aşamasında).
+  Widget _buildMoreMenu(bool isControllerConnected) {
+    return PopupMenuButton<String>(
+      tooltip: "Daha Fazla",
+      color: const Color(0xFF252538),
+      icon: const Icon(Icons.more_vert, color: Colors.white70),
+      onSelected: (value) {
+        switch (value) {
+          case 'yardim':
+            _showHelpPopup();
+            break;
+          case 'dali':
+            if (isControllerConnected) _showDaliPopup();
+            break;
+          case 'oda':
+            _showRoomManagementDialog();
+            break;
+          case 'ozet':
+            _showSummaryPopup();
+            break;
+          case 'dosya_oku':
+            _loadJsonFromFile();
+            break;
+          case 'dosya_yaz':
+            _saveJsonToFile();
+            break;
+          case 'cihaz_test':
+            _showDeviceTestPopup();
+            break;
+        }
+      },
+      itemBuilder: (context) => [
+        const PopupMenuItem(
+          value: 'yardim',
+          child: Row(children: [
+            Icon(Icons.help_outline, size: 18, color: Colors.white70),
+            SizedBox(width: 10),
+            Text("Yardım", style: TextStyle(fontSize: 13)),
+          ]),
+        ),
+        PopupMenuItem(
+          value: 'dali',
+          enabled: isControllerConnected,
+          child: Row(children: [
+            Icon(Icons.lightbulb_outline, size: 18, color: isControllerConnected ? Colors.white70 : Colors.white24),
+            const SizedBox(width: 10),
+            Text("DALI", style: TextStyle(fontSize: 13, color: isControllerConnected ? Colors.white : Colors.white24)),
+          ]),
+        ),
+        const PopupMenuItem(
+          value: 'oda',
+          child: Row(children: [
+            Icon(Icons.room_preferences, size: 18, color: Colors.white70),
+            SizedBox(width: 10),
+            Text("Oda Düzenle", style: TextStyle(fontSize: 13)),
+          ]),
+        ),
+        const PopupMenuItem(
+          value: 'ozet',
+          child: Row(children: [
+            Icon(Icons.analytics, size: 18, color: Colors.white70),
+            SizedBox(width: 10),
+            Text("Özet", style: TextStyle(fontSize: 13)),
+          ]),
+        ),
+        const PopupMenuDivider(),
+        const PopupMenuItem(
+          value: 'dosya_oku',
+          child: Row(children: [
+            Icon(Icons.file_open, size: 18, color: Colors.white70),
+            SizedBox(width: 10),
+            Text("Dosya Oku", style: TextStyle(fontSize: 13)),
+          ]),
+        ),
+        const PopupMenuItem(
+          value: 'dosya_yaz',
+          child: Row(children: [
+            Icon(Icons.save, size: 18, color: Colors.white70),
+            SizedBox(width: 10),
+            Text("Dosya Yaz", style: TextStyle(fontSize: 13)),
+          ]),
+        ),
+        const PopupMenuDivider(),
+        const PopupMenuItem(
+          value: 'cihaz_test',
+          child: Row(children: [
+            Icon(Icons.fact_check_outlined, size: 18, color: Colors.white70),
+            SizedBox(width: 10),
+            Text("Cihaz Testi", style: TextStyle(fontSize: 13)),
+          ]),
+        ),
+      ],
+    );
+  }
+
+  // ROLE1 + ROLE_EK ortak fabrika test ekranı — adresleme ÖNCESİ, test
+  // masasında kullanılır. Açılışta rl1_set_testmode ile kartı test moduna
+  // alır (RS485 üzerinden rl1_tus bildirimlerini dinlemeye başlar), kapanışta
+  // mutlaka geri kapatır (test modu her iki kartta da fail-safe RAM-only ama
+  // biz de temiz kapatalım). frmtype==2 (ROLE_EK) okunursa "Pin Aralığı"
+  // bölümü (fout/fin) ek olarak gösterilir — ROLE1'de bu alan yok.
+  Future<void> _showDeviceTestPopup() async {
+    final ip = _manager.config.controllerInfo?['ip'];
+    if (ip == null) {
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E1E2E),
+          title: const Text("Cihaz Testi", style: TextStyle(color: Colors.white)),
+          content: const Text("Önce cihaza bağlanın (BAĞLAN).", style: TextStyle(color: Colors.white70)),
+          actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("Kapat"))],
+        ),
+      );
+      return;
+    }
+
+    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    int rlCounter = 0;
+    final owner = InternetAddress(ip);
+
+    void send(Map<String, dynamic> payload) {
+      final cmd = {"pck": {"type": "UN", "id": "${rlCounter++}"}, "payload": payload};
+      socket.send(utf8.encode(jsonEncode(cmd)), owner, 53250);
+      debugPrint("[RL1 TEST TX] -> $ip:53250 | ${jsonEncode(cmd)}");
+    }
+
+    final tusPressed = List<bool>.filled(5, false);
+    String statusMessage = "Test modu açılıyor...";
+    final idController = TextEditingController();
+    final foutController = TextEditingController();
+    final finController = TextEditingController();
+    int? currentId;
+    int? frmType;
+    int? currentFout;
+    int? currentFin;
+    String pinRangeMessage = "";
+    late void Function(void Function()) setPopupState;
+    void Function(void Function())? setPinRangeState;
+
+    send({"com": "rl1_set_testmode", "mode": 1});
+    send({"com": "rl1_get_id"});
+    // Ek Röle'ye (frmtype=2) özel — ROLE1 bu komutu tanımaz, sessizce yanıtsız kalır.
+    send({"com": "rl1_get_pinrange"});
+
+    final sub = socket.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final dg = socket.receive();
+      if (dg == null) return;
+      try {
+        String txt = utf8.decode(dg.data);
+        final lastBrace = txt.lastIndexOf('}');
+        if (lastBrace != -1) txt = txt.substring(0, lastBrace + 1);
+        final decoded = jsonDecode(txt);
+        if (decoded is! Map || decoded['com'] == null) return;
+        debugPrint("[RL1 TEST RX] <- ${dg.address.address}:${dg.port} | $txt");
+
+        if (decoded['com'] == 'rl1_set_testmode') {
+          setPopupState(() => statusMessage = decoded['mode'] == 1
+              ? "Test modu açık. Kartın 5 tuşuna da tek tek basın."
+              : "Test modu kapatıldı.");
+        } else if (decoded['com'] == 'rl1_tus') {
+          final dev = int.tryParse(decoded['dev'].toString()) ?? 0;
+          final durum = int.tryParse(decoded['durum'].toString()) ?? 0;
+          if (dev >= 1 && dev <= 5 && durum == 1) {
+            setPopupState(() {
+              tusPressed[dev - 1] = true;
+              statusMessage = "Tuş $dev algılandı.";
+            });
+          }
+        } else if (decoded['com'] == 'rl1_get_id') {
+          final id = int.tryParse(decoded['id'].toString());
+          final type = int.tryParse(decoded['frmtype'].toString());
+          setPopupState(() {
+            currentId = id;
+            frmType = type;
+            idController.text = (id == null || id >= 254) ? "" : id.toString();
+            statusMessage = "ID okundu: ${id ?? '-'}";
+          });
+        } else if (decoded['com'] == 'rl1_set_id') {
+          final id = int.tryParse(decoded['id'].toString());
+          setPopupState(() {
+            currentId = id;
+            statusMessage = "ID yazıldı: ${id ?? '-'}";
+          });
+        } else if (decoded['com'] == 'rl1_get_pinrange') {
+          final fout = int.tryParse(decoded['fout'].toString());
+          final fin = int.tryParse(decoded['fin'].toString());
+          currentFout = fout;
+          currentFin = fin;
+          foutController.text = fout?.toString() ?? "";
+          finController.text = fin?.toString() ?? "";
+          pinRangeMessage = "Pin aralığı okundu.";
+          setPinRangeState?.call(() {});
+        } else if (decoded['com'] == 'rl1_set_pinrange') {
+          final fout = int.tryParse(decoded['fout'].toString());
+          final fin = int.tryParse(decoded['fin'].toString());
+          currentFout = fout;
+          currentFin = fin;
+          pinRangeMessage = "Pin aralığı yazıldı: fout=$fout, fin=$fin";
+          setPinRangeState?.call(() {});
+        }
+      } catch (e) {
+        debugPrint("[RL1 TEST RX] parse hatası: $e");
+      }
+    });
+
+    await showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) {
+          setPopupState = setState;
+          final allTested = tusPressed.every((e) => e);
+          return AlertDialog(
+            backgroundColor: const Color(0xFF1E1E2E),
+            title: const Text("Cihaz Testi (Fabrika)", style: TextStyle(color: Colors.cyanAccent)),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text("Röle Testi", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: () => send({"com": "rl1_status_all", "durum": 1}),
+                          child: const Text("Tüm Röleleri Aç"),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: ElevatedButton(
+                          onPressed: () => send({"com": "rl1_status_all", "durum": 0}),
+                          child: const Text("Tüm Röleleri Kapat"),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  const Text("Tuş Testi", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                  const SizedBox(height: 4),
+                  const Text(
+                    "Kartın üzerindeki 5 fiziksel tuşa tek tek basın, aşağıda işaretlensin.",
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: List.generate(5, (i) {
+                      final ok = tusPressed[i];
+                      return Column(
+                        children: [
+                          Icon(
+                            ok ? Icons.check_circle : Icons.radio_button_unchecked,
+                            color: ok ? Colors.greenAccent : Colors.white24,
+                            size: 28,
+                          ),
+                          const SizedBox(height: 4),
+                          Text("Tuş ${i + 1}", style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                        ],
+                      );
+                    }),
+                  ),
+                  const SizedBox(height: 16),
+                  if (allTested)
+                    const Text("Tüm tuşlar test edildi ✓", style: TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold))
+                  else
+                    Text(statusMessage, style: const TextStyle(color: Colors.cyanAccent, fontSize: 12)),
+                  const SizedBox(height: 20),
+                  const Text("Adresleme", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                  const SizedBox(height: 4),
+                  const Text(
+                    "Donanım testi bittikten sonra kartın kalıcı RS485 kimliğini buradan verin.",
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 100,
+                        child: TextField(
+                          controller: idController,
+                          keyboardType: TextInputType.number,
+                          style: const TextStyle(color: Colors.white),
+                          decoration: const InputDecoration(labelText: "ID (0-253)", isDense: true),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      ElevatedButton(
+                        onPressed: () => send({"com": "rl1_get_id"}),
+                        child: const Text("ID OKU"),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        onPressed: () {
+                          final id = int.tryParse(idController.text);
+                          if (id == null || id < 0 || id > 253) {
+                            setPopupState(() => statusMessage = "Hata: ID 0-253 aralığında olmalı!");
+                            return;
+                          }
+                          send({"com": "rl1_set_id", "id": id});
+                        },
+                        child: const Text("ID YAZ"),
+                      ),
+                    ],
+                  ),
+                  if (currentId != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      "Kartın şu anki ID'si: $currentId  |  "
+                      "${frmType == 1 ? "Cihaz Tipi: DALI 5li Röle" : frmType == 2 ? "Cihaz Tipi: 5li Ek Röle" : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)"}",
+                      style: const TextStyle(color: Colors.white54, fontSize: 11),
+                    ),
+                  ],
+                  if (frmType == 2) ...[
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        icon: const Icon(Icons.pin_outlined, size: 16),
+                        label: const Text("Pin Aralığı (Röle/Tuş)"),
+                        onPressed: () async {
+                          await showDialog(
+                            context: context,
+                            builder: (pctx) => StatefulBuilder(
+                              builder: (pctx, setPState) {
+                                setPinRangeState = setPState;
+                                return AlertDialog(
+                                  backgroundColor: const Color(0xFF1E1E2E),
+                                  title: const Text("Pin Aralığı (Röle/Tuş)", style: TextStyle(color: Colors.orangeAccent)),
+                                  content: SizedBox(
+                                    width: 340,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        const Text(
+                                          "Kartın 5 rölesi fout..fout+4, 5 tuşu fin..fin+4 global pin ID'sini "
+                                          "kullanır. Projedeki başka hiçbir cihazla (ana kutunun kendi anahtarları "
+                                          "dahil) çakışmamalı. Sadece Ek Röle (frmtype=2) kartlarında bulunur.",
+                                          style: TextStyle(color: Colors.white38, fontSize: 11),
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: TextField(
+                                                controller: foutController,
+                                                keyboardType: TextInputType.number,
+                                                style: const TextStyle(color: Colors.white),
+                                                decoration: const InputDecoration(labelText: "FOUT", isDense: true),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: TextField(
+                                                controller: finController,
+                                                keyboardType: TextInputType.number,
+                                                style: const TextStyle(color: Colors.white),
+                                                decoration: const InputDecoration(labelText: "FIN", isDense: true),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: ElevatedButton(
+                                                onPressed: () => send({"com": "rl1_get_pinrange"}),
+                                                child: const Text("OKU"),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 8),
+                                            Expanded(
+                                              child: ElevatedButton(
+                                                onPressed: () {
+                                                  final fout = int.tryParse(foutController.text);
+                                                  final fin = int.tryParse(finController.text);
+                                                  if (fout == null || fout < 0 || fout > 253 || fin == null || fin < 0 || fin > 253) {
+                                                    setPState(() => pinRangeMessage = "Hata: FOUT/FIN 0-253 aralığında olmalı!");
+                                                    return;
+                                                  }
+                                                  send({"com": "rl1_set_pinrange", "fout": fout, "fin": fin});
+                                                },
+                                                child: const Text("YAZ"),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        if (currentFout != null && currentFin != null) ...[
+                                          const SizedBox(height: 10),
+                                          Text(
+                                            "Röle pinleri: $currentFout-${currentFout! + 4}  |  Tuş pinleri: $currentFin-${currentFin! + 4}",
+                                            style: const TextStyle(color: Colors.white54, fontSize: 11),
+                                          ),
+                                        ],
+                                        if (pinRangeMessage.isNotEmpty) ...[
+                                          const SizedBox(height: 6),
+                                          Text(pinRangeMessage, style: const TextStyle(color: Colors.cyanAccent, fontSize: 11)),
+                                        ],
+                                      ],
+                                    ),
+                                  ),
+                                  actions: [
+                                    TextButton(onPressed: () => Navigator.pop(pctx), child: const Text("Kapat")),
+                                  ],
+                                );
+                              },
+                            ),
+                          );
+                          setPinRangeState = null;
+                        },
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("Kapat")),
+            ],
+          );
+        },
+      ),
+    );
+
+    // Dialog nasıl kapatılırsa kapatılsın (Kapat butonu, dış tıklama, geri
+    // tuşu) test modunu geri kapatıp soketi temizliyoruz.
+    send({"com": "rl1_set_testmode", "mode": 0});
+    await Future.delayed(const Duration(milliseconds: 100));
+    await sub.cancel();
+    socket.close();
+    idController.dispose();
+    foutController.dispose();
+    finController.dispose();
+  }
+
   Widget _buildTopAction(IconData icon, String label, VoidCallback? onTap) {
     bool isEnabled = onTap != null;
     return InkWell(
@@ -1210,23 +1664,14 @@ class _HomeScreenState extends State<HomeScreen> {
           backgroundColor: const Color(0xFF181825),
           toolbarHeight: 70, // İkon+Yazı için yüksekliği biraz artırdık
           actions: [
-            _buildTopAction(Icons.help_outline, "YARDIM", _showHelpPopup),
-            _buildTopAction(
-              Icons.lightbulb_outline,
-              "DALI",
-              isControllerConnected ? _showDaliPopup : null,
-            ),
-            _buildTopAction(Icons.room_preferences, "ODA DÜZENLE", _showRoomManagementDialog),
             _buildTopAction(Icons.wifi, "BAĞLAN", _showConnectDialog),
-            _buildTopAction(Icons.analytics, "ÖZET", _showSummaryPopup),
             _buildTopAction(
-              Icons.settings_remote, 
-              "TFTP", 
+              Icons.settings_remote,
+              "TFTP",
               isControllerConnected ? _showTftpDialog : null
             ),
-            _buildTopAction(Icons.file_open, "DOSYA OKU", _loadJsonFromFile),
-            _buildTopAction(Icons.save, "DOSYA YAZ", _saveJsonToFile),
             _buildTopAction(Icons.code, "JSON", _showJsonPopup),
+            _buildMoreMenu(isControllerConnected),
             _buildTopAction(Icons.power_settings_new, "ÇIKIŞ", () => exit(0)),
             const SizedBox(width: 8),
           ],
