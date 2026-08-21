@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:tftp/tftp.dart';
@@ -29,11 +30,67 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _showDeleteWarning = false;
   List<Map<String, String>> _helpSections = [];
 
+  // Ana kutunun terminal kaydı "aynı IP = tek port" varsayımıyla çalışıyor
+  // (TerminalManager::add, yeni port geldiğinde eskisinin üzerine yazıyor).
+  // Her rl1_ komutu için ayrı/geçici bir socket açıp kapatmak bu kaydı sürekli
+  // değiştirip birbirini eziyordu (örn. Cihaz Testi popup'ı açıkken ADRESLEME
+  // panelinden bir istek gitmesi popup'ın kayıtlı portunu siliyordu). Bu yüzden
+  // TÜM rl1_ trafiği artık ekran ömrü boyunca açık kalan TEK bir paylaşılan
+  // socket üzerinden yapılıyor — telefon05'in zaten yaptığı gibi.
+  RawDatagramSocket? _rlSocket;
+  late final Future<void> _rlSocketReady;
+  final Map<String, Completer<Map<String, dynamic>>> _pendingRl1Requests = {};
+  final StreamController<Map<String, dynamic>> _rl1Broadcast = StreamController<Map<String, dynamic>>.broadcast();
+
+  Future<void> _initRl1Socket() async {
+    _rlSocket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    debugPrint("[RL1 SHARED SOCKET] local port ${_rlSocket!.port} üzerinde açıldı.");
+    _rlSocket!.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final dg = _rlSocket!.receive();
+      if (dg == null) return;
+      final String rawTxt = utf8.decode(dg.data);
+      // İki farklı ayraç katmanı var: '#' STM32'nin RS485 satır sonlandırıcısı,
+      // '&' ise udp_server_gem'in HER UDP paketinin sonuna eklediği paket
+      // sonlandırıcısı. Ana kutu RS485'ten hızlı ard arda gelen birden fazla
+      // mesajı tek bir UDP paketinde birleştirip gönderebiliyor — her iki
+      // ayracı da ayırıcı kabul edip HEPSİNİ işliyoruz.
+      final parts = rawTxt.split(RegExp(r'[#&]')).map((s) => s.trim()).where((s) => s.isNotEmpty);
+      for (final txt in parts) {
+        Map<String, dynamic> decoded;
+        try {
+          final d = jsonDecode(txt);
+          if (d is! Map<String, dynamic>) continue;
+          decoded = d;
+        } catch (e) {
+          debugPrint("[RL1 SHARED SOCKET] parça parse hatası: $e | $txt");
+          continue;
+        }
+        debugPrint("[RL1 SHARED SOCKET RX] <- ${dg.address.address}:${dg.port} | $txt");
+        final String? com = decoded['com'] as String?;
+        if (com == null) continue;
+        // Bekleyen bir _sendRl1Command isteği varsa (com'a göre eşleşen) onu
+        // tamamla; ayrıca test popup'ı gibi sürekli dinleyenler için de yayınla
+        // (rl1_tus gibi kimsenin "cevap" olarak beklemediği mesajlar dahil).
+        _pendingRl1Requests.remove(com)?.complete(decoded);
+        _rl1Broadcast.add(decoded);
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
+    _rlSocketReady = _initRl1Socket();
     _initPackageInfo();
     _loadHelpFile();
+  }
+
+  @override
+  void dispose() {
+    _rlSocket?.close();
+    _rl1Broadcast.close();
+    super.dispose();
   }
 
   Future<void> _loadHelpFile() async {
@@ -252,42 +309,28 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<Map<String, dynamic>?> _sendRl1Command(Map<String, dynamic> payload) async {
     final ip = _manager.config.controllerInfo?['ip'];
     if (ip == null) return null;
+    await _rlSocketReady;
+    final socket = _rlSocket;
+    if (socket == null) return null;
 
-    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    final String com = payload['com'] as String;
+    final completer = Completer<Map<String, dynamic>>();
+    _pendingRl1Requests[com] = completer;
+
+    final cmd = {
+      "pck": {"type": "UN", "id": "$_rlCounter"},
+      "payload": payload,
+    };
+    socket.send(utf8.encode(jsonEncode(cmd)), InternetAddress(ip), 53250);
+    debugPrint("[RL1 UDP TX] local:${socket.port} -> $ip:53250 | ${jsonEncode(cmd)}");
+    _rlCounter++;
+
     try {
-      final cmd = {
-        "pck": {"type": "UN", "id": "$_rlCounter"},
-        "payload": payload,
-      };
-      socket.send(utf8.encode(jsonEncode(cmd)), InternetAddress(ip), 53250);
-      debugPrint("[RL1 UDP TX] local:${socket.port} -> $ip:53250 | ${jsonEncode(cmd)}");
-      _rlCounter++;
-
-      Datagram? dg;
-      int retries = 0;
-      while (dg == null && retries < 30) {
-        await Future.delayed(const Duration(milliseconds: 100));
-        dg = socket.receive();
-        retries++;
-      }
-      if (dg == null) {
-        debugPrint("[RL1 UDP RX] local:${socket.port} | timeout, hiç paket gelmedi (${retries * 100}ms)");
-        return null;
-      }
-
-      String responseStr = utf8.decode(dg.data);
-      debugPrint("[RL1 UDP RX] local:${socket.port} <- ${dg.address.address}:${dg.port} | $responseStr");
-      int lastBrace = responseStr.lastIndexOf('}');
-      if (lastBrace != -1) responseStr = responseStr.substring(0, lastBrace + 1);
-      final decoded = jsonDecode(responseStr);
-      // rl1_ cevapları ESP32/STM32 tarafından zarflanmadan (payload sarmalı olmadan)
-      // olduğu gibi iletiliyor: {"com":"rl1_...", ...}
-      if (decoded is Map<String, dynamic> && decoded.containsKey('com')) {
-        return decoded;
-      }
+      return await completer.future.timeout(const Duration(seconds: 3));
+    } on TimeoutException {
+      debugPrint("[RL1 UDP RX] local:${socket.port} | '$com' cevabı gelmedi (3000ms timeout)");
+      _pendingRl1Requests.remove(com);
       return null;
-    } finally {
-      socket.close();
     }
   }
 
@@ -295,19 +338,17 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _sendRl1Fire(Map<String, dynamic> payload) async {
     final ip = _manager.config.controllerInfo?['ip'];
     if (ip == null) return;
+    await _rlSocketReady;
+    final socket = _rlSocket;
+    if (socket == null) return;
 
-    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-    try {
-      final cmd = {
-        "pck": {"type": "UN", "id": "$_rlCounter"},
-        "payload": payload,
-      };
-      socket.send(utf8.encode(jsonEncode(cmd)), InternetAddress(ip), 53250);
-      debugPrint("[RL1 UDP TX] local:${socket.port} -> $ip:53250 | ${jsonEncode(cmd)}");
-      _rlCounter++;
-    } finally {
-      socket.close();
-    }
+    final cmd = {
+      "pck": {"type": "UN", "id": "$_rlCounter"},
+      "payload": payload,
+    };
+    socket.send(utf8.encode(jsonEncode(cmd)), InternetAddress(ip), 53250);
+    debugPrint("[RL1 UDP TX] local:${socket.port} -> $ip:53250 | ${jsonEncode(cmd)}");
+    _rlCounter++;
   }
 
   void _showDaliPopup() {
@@ -318,6 +359,7 @@ class _HomeScreenState extends State<HomeScreen> {
     String statusMessage = "";
     int? currentId;
     int? frmType;
+    String? fwVersion;
 
     showDialog(
       context: context,
@@ -361,9 +403,18 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ? "Cihaz Tipi: 5li Röle"
                                   : frmType == 2
                                       ? "Cihaz Tipi: 5li Ek Röle"
-                                      : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)",
+                                      : frmType == 3
+                                          ? "Cihaz Tipi: Dual Blind (2 Perde+1 Lamba)"
+                                          : frmType == 4
+                                              ? "Cihaz Tipi: Single Blind (1 Perde+3 Röle)"
+                                              : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)",
                               style: const TextStyle(color: Colors.lightGreenAccent, fontSize: 13),
                             ),
+                            if (fwVersion != null)
+                              Text(
+                                "Firmware: v$fwVersion",
+                                style: const TextStyle(color: Colors.lightGreenAccent, fontSize: 13),
+                              ),
                             const SizedBox(height: 12),
                           ],
                           TextField(
@@ -391,6 +442,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                           if (resp != null && resp['com'] == 'rl1_get_id') {
                                             currentId = resp['id'] as int?;
                                             frmType = resp['frmtype'] as int?;
+                                            fwVersion = resp['fwver'] as String?;
                                             idController.text = currentId?.toString() ?? "";
                                             statusMessage = "ID okundu.";
                                           } else {
@@ -463,6 +515,306 @@ class _HomeScreenState extends State<HomeScreen> {
                               "Röle/tuş numaralandırması (fout/fin) kurulum sırasında atanıyor, "
                               "bu ekrandan değiştirilemez.",
                               style: TextStyle(color: Colors.white38, fontSize: 11),
+                            ),
+                          ] else if (frmType == 3) ...[
+                            const Text(
+                              "Bu kart bir Dual Blind (frmtype=3, 2 Perde + 1 Lamba). Adres yazma eski "
+                              "protokolle (adres/status, rl1_ önekli değil), okuma rl1_get_adres iledir.",
+                              style: TextStyle(color: Colors.white38, fontSize: 11),
+                            ),
+                            const SizedBox(height: 10),
+                            ...List.generate(3, (i) {
+                              final dev = i + 1;
+                              final isLamp = dev == 3;
+                              final label = dev == 1 ? "Perde 1" : dev == 2 ? "Perde 2" : "Lamba";
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 4),
+                                child: Row(
+                                  children: [
+                                    SizedBox(width: 56, child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12))),
+                                    SizedBox(
+                                      width: 52,
+                                      child: TextField(
+                                        controller: addrControllers[i],
+                                        keyboardType: TextInputType.number,
+                                        style: const TextStyle(color: Colors.white, fontSize: 12),
+                                        decoration: const InputDecoration(labelText: "Adr", isDense: true),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      icon: const Icon(Icons.save, size: 16, color: Colors.greenAccent),
+                                      tooltip: "Adresle",
+                                      onPressed: () async {
+                                        final adr = int.tryParse(addrControllers[i].text);
+                                        if (adr == null || adr < 0 || adr > 63) {
+                                          setPopupState(() => statusMessage = "Hata: Adres 0-63 aralığında olmalı!");
+                                          return;
+                                        }
+                                        await _sendRl1Fire({"com": "rl1_adres", "dev": dev, "adr": adr});
+                                        setPopupState(() => statusMessage = "$label adresi $adr olarak gönderildi.");
+                                      },
+                                    ),
+                                    PopupMenuButton<String>(
+                                      icon: const Icon(Icons.more_vert, size: 16, color: Colors.white70),
+                                      tooltip: "İşlemler",
+                                      color: const Color(0xFF252538),
+                                      onSelected: (value) async {
+                                        switch (value) {
+                                          case 'sil':
+                                            await _sendRl1Fire({"com": "rl1_adres", "dev": dev, "adr": 255});
+                                            setPopupState(() => statusMessage = "$label adresi silindi.");
+                                            break;
+                                          case 'ac':
+                                            await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 0});
+                                            setPopupState(() => statusMessage = "$label açıldı.");
+                                            break;
+                                          case 'kapat':
+                                            await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 1});
+                                            setPopupState(() => statusMessage = "$label kapatıldı.");
+                                            break;
+                                          case 'toggle':
+                                            await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 2});
+                                            setPopupState(() => statusMessage = "$label toggle edildi.");
+                                            break;
+                                          case 'reset_params':
+                                            setPopupState(() => statusMessage = "$label parametreleri sıfırlanıyor...");
+                                            final resp = await _sendRl1Command({"com": "rl1_reset_params", "dev": dev});
+                                            setPopupState(() {
+                                              statusMessage = (resp != null && resp['ok'] == 1)
+                                                  ? "$label parametreleri fabrika ayarına döndürüldü."
+                                                  : "Hata: $label parametreleri sıfırlanamadı!";
+                                            });
+                                            break;
+                                        }
+                                      },
+                                      itemBuilder: (context) => [
+                                        const PopupMenuItem(
+                                          value: 'sil',
+                                          child: Row(children: [
+                                            Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                                            SizedBox(width: 8),
+                                            Text("Adresi Sil", style: TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                        PopupMenuItem(
+                                          value: 'ac',
+                                          child: Row(children: [
+                                            const Icon(Icons.play_arrow, size: 16, color: Colors.amber),
+                                            const SizedBox(width: 8),
+                                            Text(isLamp ? "Aç" : "Aç (Perde)", style: const TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                        PopupMenuItem(
+                                          value: 'kapat',
+                                          child: Row(children: [
+                                            const Icon(Icons.stop, size: 16, color: Colors.white54),
+                                            const SizedBox(width: 8),
+                                            Text(isLamp ? "Kapat" : "Kapat (Perde)", style: const TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                        if (isLamp)
+                                          const PopupMenuItem(
+                                            value: 'toggle',
+                                            child: Row(children: [
+                                              Icon(Icons.swap_horiz, size: 16, color: Colors.cyanAccent),
+                                              SizedBox(width: 8),
+                                              Text("Toggle", style: TextStyle(fontSize: 12)),
+                                            ]),
+                                          ),
+                                        const PopupMenuDivider(),
+                                        const PopupMenuItem(
+                                          value: 'reset_params',
+                                          child: Row(children: [
+                                            Icon(Icons.restore, size: 16, color: Colors.orangeAccent),
+                                            SizedBox(width: 8),
+                                            Text("Parametreleri Sıfırla", style: TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }),
+                            const SizedBox(height: 8),
+                            SizedBox(
+                              height: 26,
+                              child: ElevatedButton(
+                                style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
+                                onPressed: isProcessing
+                                    ? null
+                                    : () async {
+                                        setPopupState(() {
+                                          isProcessing = true;
+                                          statusMessage = "Adresler okunuyor...";
+                                        });
+                                        final adrResp = await _sendRl1Command({"com": "rl1_get_adres"});
+                                        setPopupState(() {
+                                          isProcessing = false;
+                                          if (adrResp != null && adrResp['com'] == 'rl1_get_adres' && adrResp['adr'] is List) {
+                                            final adrList = adrResp['adr'] as List;
+                                            for (int i = 0; i < 3 && i < adrList.length; i++) {
+                                              final v = adrList[i] as int?;
+                                              addrControllers[i].text = (v == null || v == 255) ? "" : v.toString();
+                                            }
+                                            statusMessage = "Adresler okundu.";
+                                          } else {
+                                            statusMessage = "Hata: Cihazdan yanıt alınamadı!";
+                                          }
+                                        });
+                                      },
+                                child: const Text("OKU", style: TextStyle(fontSize: 11)),
+                              ),
+                            ),
+                          ] else if (frmType == 4) ...[
+                            const Text(
+                              "Bu kart bir Single Blind (frmtype=4, 1 Perde + 3 Röle). Adres yazma eski "
+                              "protokolle (adres/status, rl1_ önekli değil), okuma rl1_get_adres iledir.",
+                              style: TextStyle(color: Colors.white38, fontSize: 11),
+                            ),
+                            const SizedBox(height: 10),
+                            ...List.generate(4, (i) {
+                              final dev = i + 1;
+                              final isRelay = dev != 1;
+                              final label = dev == 1 ? "Perde" : "Röle ${dev - 1}";
+                              return Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 4),
+                                child: Row(
+                                  children: [
+                                    SizedBox(width: 56, child: Text(label, style: const TextStyle(color: Colors.white, fontSize: 12))),
+                                    SizedBox(
+                                      width: 52,
+                                      child: TextField(
+                                        controller: addrControllers[i],
+                                        keyboardType: TextInputType.number,
+                                        style: const TextStyle(color: Colors.white, fontSize: 12),
+                                        decoration: const InputDecoration(labelText: "Adr", isDense: true),
+                                      ),
+                                    ),
+                                    IconButton(
+                                      icon: const Icon(Icons.save, size: 16, color: Colors.greenAccent),
+                                      tooltip: "Adresle",
+                                      onPressed: () async {
+                                        final adr = int.tryParse(addrControllers[i].text);
+                                        if (adr == null || adr < 0 || adr > 63) {
+                                          setPopupState(() => statusMessage = "Hata: Adres 0-63 aralığında olmalı!");
+                                          return;
+                                        }
+                                        await _sendRl1Fire({"com": "rl1_adres", "dev": dev, "adr": adr});
+                                        setPopupState(() => statusMessage = "$label adresi $adr olarak gönderildi.");
+                                      },
+                                    ),
+                                    PopupMenuButton<String>(
+                                      icon: const Icon(Icons.more_vert, size: 16, color: Colors.white70),
+                                      tooltip: "İşlemler",
+                                      color: const Color(0xFF252538),
+                                      onSelected: (value) async {
+                                        switch (value) {
+                                          case 'sil':
+                                            await _sendRl1Fire({"com": "rl1_adres", "dev": dev, "adr": 255});
+                                            setPopupState(() => statusMessage = "$label adresi silindi.");
+                                            break;
+                                          case 'ac':
+                                            await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 0});
+                                            setPopupState(() => statusMessage = "$label açıldı.");
+                                            break;
+                                          case 'kapat':
+                                            await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 1});
+                                            setPopupState(() => statusMessage = "$label kapatıldı.");
+                                            break;
+                                          case 'toggle':
+                                            await _sendRl1Fire({"com": "rl1_status", "dev": dev, "durum": 2});
+                                            setPopupState(() => statusMessage = "$label toggle edildi.");
+                                            break;
+                                          case 'reset_params':
+                                            setPopupState(() => statusMessage = "$label parametreleri sıfırlanıyor...");
+                                            final resp = await _sendRl1Command({"com": "rl1_reset_params", "dev": dev});
+                                            setPopupState(() {
+                                              statusMessage = (resp != null && resp['ok'] == 1)
+                                                  ? "$label parametreleri fabrika ayarına döndürüldü."
+                                                  : "Hata: $label parametreleri sıfırlanamadı!";
+                                            });
+                                            break;
+                                        }
+                                      },
+                                      itemBuilder: (context) => [
+                                        const PopupMenuItem(
+                                          value: 'sil',
+                                          child: Row(children: [
+                                            Icon(Icons.delete_outline, size: 16, color: Colors.redAccent),
+                                            SizedBox(width: 8),
+                                            Text("Adresi Sil", style: TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                        PopupMenuItem(
+                                          value: 'ac',
+                                          child: Row(children: [
+                                            const Icon(Icons.play_arrow, size: 16, color: Colors.amber),
+                                            const SizedBox(width: 8),
+                                            Text(isRelay ? "Aç" : "Aç (Perde)", style: const TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                        PopupMenuItem(
+                                          value: 'kapat',
+                                          child: Row(children: [
+                                            const Icon(Icons.stop, size: 16, color: Colors.white54),
+                                            const SizedBox(width: 8),
+                                            Text(isRelay ? "Kapat" : "Kapat (Perde)", style: const TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                        if (isRelay)
+                                          const PopupMenuItem(
+                                            value: 'toggle',
+                                            child: Row(children: [
+                                              Icon(Icons.swap_horiz, size: 16, color: Colors.cyanAccent),
+                                              SizedBox(width: 8),
+                                              Text("Toggle", style: TextStyle(fontSize: 12)),
+                                            ]),
+                                          ),
+                                        const PopupMenuDivider(),
+                                        const PopupMenuItem(
+                                          value: 'reset_params',
+                                          child: Row(children: [
+                                            Icon(Icons.restore, size: 16, color: Colors.orangeAccent),
+                                            SizedBox(width: 8),
+                                            Text("Parametreleri Sıfırla", style: TextStyle(fontSize: 12)),
+                                          ]),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }),
+                            const SizedBox(height: 8),
+                            SizedBox(
+                              height: 26,
+                              child: ElevatedButton(
+                                style: ElevatedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 10)),
+                                onPressed: isProcessing
+                                    ? null
+                                    : () async {
+                                        setPopupState(() {
+                                          isProcessing = true;
+                                          statusMessage = "Adresler okunuyor...";
+                                        });
+                                        final adrResp = await _sendRl1Command({"com": "rl1_get_adres"});
+                                        setPopupState(() {
+                                          isProcessing = false;
+                                          if (adrResp != null && adrResp['com'] == 'rl1_get_adres' && adrResp['adr'] is List) {
+                                            final adrList = adrResp['adr'] as List;
+                                            for (int i = 0; i < 4 && i < adrList.length; i++) {
+                                              final v = adrList[i] as int?;
+                                              addrControllers[i].text = (v == null || v == 255) ? "" : v.toString();
+                                            }
+                                            statusMessage = "Adresler okundu.";
+                                          } else {
+                                            statusMessage = "Hata: Cihazdan yanıt alınamadı!";
+                                          }
+                                        });
+                                      },
+                                child: const Text("OKU", style: TextStyle(fontSize: 11)),
+                              ),
                             ),
                           ] else ...[
                           // Aşağıdaki 5 kanal listesi frmtype==1 (ROLE1/5li röle) içindir.
@@ -1195,14 +1547,16 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    final socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-    int rlCounter = 0;
+    await _rlSocketReady;
+    final socket = _rlSocket;
+    if (socket == null) return;
     final owner = InternetAddress(ip);
 
     void send(Map<String, dynamic> payload) {
-      final cmd = {"pck": {"type": "UN", "id": "${rlCounter++}"}, "payload": payload};
+      final cmd = {"pck": {"type": "UN", "id": "$_rlCounter"}, "payload": payload};
       socket.send(utf8.encode(jsonEncode(cmd)), owner, 53250);
       debugPrint("[RL1 TEST TX] -> $ip:53250 | ${jsonEncode(cmd)}");
+      _rlCounter++;
     }
 
     final tusPressed = List<bool>.filled(5, false);
@@ -1212,6 +1566,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final finController = TextEditingController();
     int? currentId;
     int? frmType;
+    String? fwVersion;
     int? currentFout;
     int? currentFin;
     String pinRangeMessage = "";
@@ -1223,18 +1578,10 @@ class _HomeScreenState extends State<HomeScreen> {
     // Ek Röle'ye (frmtype=2) özel — ROLE1 bu komutu tanımaz, sessizce yanıtsız kalır.
     send({"com": "rl1_get_pinrange"});
 
-    final sub = socket.listen((event) {
-      if (event != RawSocketEvent.read) return;
-      final dg = socket.receive();
-      if (dg == null) return;
-      try {
-        String txt = utf8.decode(dg.data);
-        final lastBrace = txt.lastIndexOf('}');
-        if (lastBrace != -1) txt = txt.substring(0, lastBrace + 1);
-        final decoded = jsonDecode(txt);
-        if (decoded is! Map || decoded['com'] == null) return;
-        debugPrint("[RL1 TEST RX] <- ${dg.address.address}:${dg.port} | $txt");
-
+    // Paylaşılan soketin merkezi dinleyicisi (initState/_initRl1Socket) zaten
+    // ayraçlara göre bölüp JSON parse ediyor ve "com" alanı olan her mesajı
+    // burada yayınlıyor — bu popup sadece kendi ilgilendiği komutları işliyor.
+    final sub = _rl1Broadcast.stream.listen((decoded) {
         if (decoded['com'] == 'rl1_set_testmode') {
           setPopupState(() => statusMessage = decoded['mode'] == 1
               ? "Test modu açık. Kartın 5 tuşuna da tek tek basın."
@@ -1254,6 +1601,7 @@ class _HomeScreenState extends State<HomeScreen> {
           setPopupState(() {
             currentId = id;
             frmType = type;
+            fwVersion = decoded['fwver'] as String?;
             idController.text = (id == null || id >= 254) ? "" : id.toString();
             statusMessage = "ID okundu: ${id ?? '-'}";
           });
@@ -1280,9 +1628,6 @@ class _HomeScreenState extends State<HomeScreen> {
           pinRangeMessage = "Pin aralığı yazıldı: fout=$fout, fin=$fin";
           setPinRangeState?.call(() {});
         }
-      } catch (e) {
-        debugPrint("[RL1 TEST RX] parse hatası: $e");
-      }
     });
 
     await showDialog(
@@ -1296,25 +1641,41 @@ class _HomeScreenState extends State<HomeScreen> {
             title: const Text("Cihaz Testi (Fabrika)", style: TextStyle(color: Colors.cyanAccent)),
             content: SizedBox(
               width: 420,
-              child: Column(
+              child: SingleChildScrollView(
+                child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text("Röle Testi", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                  Text((frmType == 3 || frmType == 4) ? "Perde + Röle Testi" : "Röle Testi",
+                      style: const TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                  if (frmType == 3) ...[
+                    const SizedBox(height: 4),
+                    const Text(
+                      "Aç: 2 perde de açılır + lamba yanar. Kapat: 2 perde de kapanır + lamba söner.",
+                      style: TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ],
+                  if (frmType == 4) ...[
+                    const SizedBox(height: 4),
+                    const Text(
+                      "Aç: perde açılır + 3 röle de açılır. Kapat: perde kapanır + 3 röle de kapanır.",
+                      style: TextStyle(color: Colors.white38, fontSize: 11),
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   Row(
                     children: [
                       Expanded(
                         child: ElevatedButton(
                           onPressed: () => send({"com": "rl1_status_all", "durum": 1}),
-                          child: const Text("Tüm Röleleri Aç"),
+                          child: Text((frmType == 3 || frmType == 4) ? "Tümünü Aç" : "Tüm Röleleri Aç"),
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: ElevatedButton(
                           onPressed: () => send({"com": "rl1_status_all", "durum": 0}),
-                          child: const Text("Tüm Röleleri Kapat"),
+                          child: Text((frmType == 3 || frmType == 4) ? "Tümünü Kapat" : "Tüm Röleleri Kapat"),
                         ),
                       ),
                     ],
@@ -1349,6 +1710,16 @@ class _HomeScreenState extends State<HomeScreen> {
                     const Text("Tüm tuşlar test edildi ✓", style: TextStyle(color: Colors.greenAccent, fontSize: 12, fontWeight: FontWeight.bold))
                   else
                     Text(statusMessage, style: const TextStyle(color: Colors.cyanAccent, fontSize: 12)),
+                  if (frmType == 1 || frmType == 3 || frmType == 4) ...[
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton(
+                        onPressed: () => send({"com": "rl1_dalitst"}),
+                        child: const Text("DALI Out Test"),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 20),
                   const Text("Adresleme", style: TextStyle(color: Colors.orangeAccent, fontWeight: FontWeight.bold, fontSize: 13)),
                   const SizedBox(height: 4),
@@ -1391,7 +1762,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     const SizedBox(height: 6),
                     Text(
                       "Kartın şu anki ID'si: $currentId  |  "
-                      "${frmType == 1 ? "Cihaz Tipi: DALI 5li Röle" : frmType == 2 ? "Cihaz Tipi: 5li Ek Röle" : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)"}",
+                      "${frmType == 1 ? "Cihaz Tipi: DALI 5li Röle" : frmType == 2 ? "Cihaz Tipi: 5li Ek Röle" : frmType == 3 ? "Cihaz Tipi: Dual Blind (2 Perde+1 Lamba)" : frmType == 4 ? "Cihaz Tipi: Single Blind (1 Perde+3 Röle)" : "Cihaz Tipi: Bilinmeyen (frmtype=$frmType)"}"
+                      "${fwVersion != null ? "  |  Firmware: v$fwVersion" : ""}",
                       style: const TextStyle(color: Colors.white54, fontSize: 11),
                     ),
                   ],
@@ -1498,6 +1870,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ],
                 ],
+                ),
               ),
             ),
             actions: [
@@ -1509,11 +1882,11 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     // Dialog nasıl kapatılırsa kapatılsın (Kapat butonu, dış tıklama, geri
-    // tuşu) test modunu geri kapatıp soketi temizliyoruz.
+    // tuşu) test modunu geri kapatıp yayın aboneliğini temizliyoruz. Soket
+    // paylaşıldığı için burada KAPATILMIYOR — ekran ömrü boyunca açık kalır.
     send({"com": "rl1_set_testmode", "mode": 0});
     await Future.delayed(const Duration(milliseconds: 100));
     await sub.cancel();
-    socket.close();
     idController.dispose();
     foutController.dispose();
     finController.dispose();
